@@ -1,59 +1,22 @@
-/*
- * Edge Computer Vision Smart Traffic Light Controller
- * ESP32 Traffic Signal Controller
- *
- * Architecture:
- *   Raspberry Pi (YOLO + traffic logic + MQTT publisher)
- *                         |
- *                       Wi-Fi
- *                         |
- *                       MQTT
- *                         v
- *                     ESP32 node
- *                         |
- *                       GPIO
- *                         v
- *                 Relay / Traffic LEDs
- *
- * The ESP32 receives commands on:
- *     traffic/signals
- *
- * Expected JSON payload:
- *     {"lane":1,"signal":"GREEN","duration":20}
- *
- * Required Arduino libraries:
- *   - PubSubClient
- *   - ArduinoJson
- *
- * IMPORTANT:
- *   Replace the Wi-Fi credentials and Raspberry Pi MQTT broker IP before
- *   using the hardware. GPIO numbers are also configurable below.
- */
 
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <string.h>
 
-// =========================
-// 1. NETWORK CONFIGURATION
-// =========================
+// ========== 1. WIFI SETTINGS ==========
+const char* WIFI_SSID = "GLA";
+const char* WIFI_PASSWORD = "GLACAMPUS";
 
-const char* WIFI_SSID = "YOUR_WIFI_NAME";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-
-// Mosquitto broker running on the Raspberry Pi.
-// Example: "192.168.1.50"
-const char* MQTT_BROKER = "192.168.1.50";
+// Your laptop's Wi-Fi IPv4 address, NOT 127.0.0.1
+const char* MQTT_BROKER = "172.16.179.60";
 const uint16_t MQTT_PORT = 1883;
 
 const char* MQTT_SIGNAL_TOPIC = "traffic/signals";
 const char* MQTT_STATUS_TOPIC = "traffic/status";
 
-// =========================
-// 2. TRAFFIC SIGNAL GPIO MAP
-// =========================
-// These are example GPIOs for a typical ESP32 DevKit board.
-// Confirm the exact board and wiring before connecting the hardware.
+// ========== 2. LED PIN MAPPING ==========
+// Order in each row: RED, YELLOW, GREEN
 
 struct LanePins {
   uint8_t red;
@@ -62,343 +25,235 @@ struct LanePins {
 };
 
 LanePins lanePins[4] = {
-  {13, 14, 16},  // Lane 1
-  {17, 18, 19},  // Lane 2
-  {21, 22, 23},  // Lane 3
-  {25, 26, 27}   // Lane 4
+  {13, 14, 4},    // Lane 1 - NORTH
+  {18, 19, 21},   // Lane 2 - SOUTH
+  {22, 23, 25},   // Lane 3 - EAST
+  {26, 27, 32}    // Lane 4 - WEST
 };
 
-// Use HIGH/LOW according to how your LEDs/relay module are wired.
-// For many relay boards the inputs are active-LOW, so change these values
-// if your relay behaves inversely.
-const uint8_t OUTPUT_ON = HIGH;
-const uint8_t OUTPUT_OFF = LOW;
+WiFiClient wifiClient;
+PubSubClient mqtt(wifiClient);
 
-// =========================
-// 3. FAIL-SAFE CONFIGURATION
-// =========================
-// If MQTT is unavailable, ESP32 falls back to a fixed signal cycle instead
-// of waiting indefinitely for a command.
+bool commandActive = false;
+unsigned long commandEndsAt = 0;
+unsigned long lastReconnectAttempt = 0;
 
-const unsigned long MQTT_RECONNECT_INTERVAL_MS = 5000;
-const unsigned long FALLBACK_GREEN_MS = 20000;
-const unsigned long FALLBACK_YELLOW_MS = 3000;
-const unsigned long FALLBACK_ALL_RED_MS = 1000;
-
-WiFiClient espClient;
-PubSubClient mqttClient(espClient);
-
-unsigned long lastMqttReconnectAttempt = 0;
-bool wasMqttConnected = false;
-unsigned long phaseStartedAt = 0;
-
-int fallbackLane = 0;
-enum FallbackPhase {
-  FALLBACK_GREEN,
-  FALLBACK_YELLOW,
-  FALLBACK_ALL_RED
-};
-FallbackPhase fallbackPhase = FALLBACK_GREEN;
-
-// Track the externally commanded state.
-int activeLane = -1;
-String activeSignal = "RED";
-unsigned long activeCommandStartedAt = 0;
-unsigned long activeCommandDurationMs = 0;
-
-// =========================
-// 4. BASIC SIGNAL HELPERS
-// =========================
-
-void setLaneOutputs(int laneIndex, bool red, bool yellow, bool green) {
-  digitalWrite(lanePins[laneIndex].red, red ? OUTPUT_ON : OUTPUT_OFF);
-  digitalWrite(lanePins[laneIndex].yellow, yellow ? OUTPUT_ON : OUTPUT_OFF);
-  digitalWrite(lanePins[laneIndex].green, green ? OUTPUT_ON : OUTPUT_OFF);
-}
+// ========== 3. TRAFFIC LIGHT FUNCTIONS ==========
 
 void setAllRed() {
   for (int i = 0; i < 4; i++) {
-    setLaneOutputs(i, true, false, false);
+    digitalWrite(lanePins[i].red, HIGH);
+    digitalWrite(lanePins[i].yellow, LOW);
+    digitalWrite(lanePins[i].green, LOW);
   }
 }
 
-void setLaneSignal(int laneIndex, const String& signal) {
-  if (laneIndex < 0 || laneIndex >= 4) {
-    setAllRed();
-    return;
-  }
-
-  // Always force every lane to RED first. This prevents two conflicting
-  // green states from being active due to a new command.
+void setLaneSignal(int lane, const char* signal) {
+  // Start with every lane red
   setAllRed();
 
-  if (signal == "GREEN") {
-    setLaneOutputs(laneIndex, false, false, true);
-  } else if (signal == "YELLOW") {
-    setLaneOutputs(laneIndex, false, true, false);
-  } else {
-    // Unknown/RED -> keep every lane red.
-    setAllRed();
-  }
-}
+  int index = lane - 1;
 
-void publishStatus(const char* status) {
-  if (!mqttClient.connected()) {
+  if (index < 0 || index >= 4) {
     return;
   }
 
-  JsonDocument doc;
-  doc["status"] = status;
-  if (activeLane >= 0) {
-    doc["lane"] = activeLane + 1;
+  if (strcmp(signal, "GREEN") == 0) {
+    digitalWrite(lanePins[index].red, LOW);
+    digitalWrite(lanePins[index].green, HIGH);
   }
-  doc["signal"] = activeSignal;
-
-  String payload;
-  serializeJson(doc, payload);
-  mqttClient.publish(MQTT_STATUS_TOPIC, payload.c_str());
+  else if (strcmp(signal, "YELLOW") == 0) {
+    digitalWrite(lanePins[index].red, LOW);
+    digitalWrite(lanePins[index].yellow, HIGH);
+  }
+  // For RED, all lanes remain red.
 }
 
-// =========================
-// 5. WIFI
-// =========================
-
-void connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) {
-    return;
-  }
-
-  Serial.print("Connecting to Wi-Fi");
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  unsigned long startedAt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startedAt < 15000) {
-    delay(500);
-    Serial.print(".");
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println();
-    Serial.print("Wi-Fi connected. ESP32 IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println();
-    Serial.println("Wi-Fi connection failed; continuing in fail-safe mode.");
-  }
-}
-
-// =========================
-// 6. MQTT CALLBACK
-// =========================
+// ========== 4. MQTT MESSAGE CALLBACK ==========
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
-  if (String(topic) != MQTT_SIGNAL_TOPIC) {
+  if (strcmp(topic, MQTT_SIGNAL_TOPIC) != 0) {
     return;
   }
 
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, payload, length);
+  char message[256];
+
+  if (length == 0 || length >= sizeof(message)) {
+    Serial.println("Rejected: MQTT message too large or empty.");
+    return;
+  }
+
+  memcpy(message, payload, length);
+  message[length] = '\0';
+
+  StaticJsonDocument<256> doc;
+
+  DeserializationError error = deserializeJson(doc, message);
 
   if (error) {
-    Serial.print("Invalid JSON command: ");
+    Serial.print("Invalid JSON: ");
     Serial.println(error.c_str());
-    setAllRed();
     return;
   }
 
   int lane = doc["lane"] | 0;
-  const char* signalRaw = doc["signal"] | "RED";
+  const char* signal = doc["signal"] | "";
   int duration = doc["duration"] | 0;
 
-  String signal = String(signalRaw);
-  signal.toUpperCase();
-
-  if (lane < 1 || lane > 4) {
-    Serial.println("Invalid lane. Valid lanes are 1-4.");
-    setAllRed();
+  // Validate command before changing any LEDs
+  if (lane < 1 || lane > 4 ||
+      duration < 1 || duration > 300) {
+    Serial.println("Rejected: invalid lane or duration.");
     return;
   }
 
-  if (signal != "RED" && signal != "YELLOW" && signal != "GREEN") {
-    Serial.println("Invalid signal. Valid values: RED, YELLOW, GREEN.");
-    setAllRed();
+  if (strcmp(signal, "RED") != 0 &&
+      strcmp(signal, "YELLOW") != 0 &&
+      strcmp(signal, "GREEN") != 0) {
+    Serial.println("Rejected: invalid signal.");
     return;
   }
 
-  if (duration < 0 || duration > 300) {
-    Serial.println("Invalid duration. Allowed range: 0-300 seconds.");
-    setAllRed();
-    return;
+  // Apply the command
+  setLaneSignal(lane, signal);
+
+  commandActive = true;
+  commandEndsAt = millis() + (unsigned long)duration * 1000UL;
+
+  Serial.printf(
+    "Received: Lane %d | %s | %d seconds\n",
+    lane, signal, duration
+  );
+
+  // Publish confirmation for monitoring
+  StaticJsonDocument<160> status;
+
+  status["lane"] = lane;
+  status["signal"] = signal;
+  status["duration"] = duration;
+
+  char output[160];
+  size_t written = serializeJson(status, output, sizeof(output));
+
+  if (written > 0) {
+    mqtt.publish(MQTT_STATUS_TOPIC, output);
   }
-
-  activeLane = lane - 1;
-  activeSignal = signal;
-  activeCommandStartedAt = millis();
-  activeCommandDurationMs = (unsigned long)duration * 1000UL;
-
-  setLaneSignal(activeLane, activeSignal);
-
-  Serial.print("MQTT command -> Lane ");
-  Serial.print(lane);
-  Serial.print(" | ");
-  Serial.print(activeSignal);
-  Serial.print(" | ");
-  Serial.print(duration);
-  Serial.println(" sec");
-
-  publishStatus("command_received");
 }
 
-// =========================
-// 7. MQTT CONNECTION
-// =========================
+// ========== 5. WIFI CONNECTION ==========
+
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("Connecting to Wi-Fi");
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+  Serial.println("Wi-Fi connected!");
+  Serial.print("ESP32 IP address: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ========== 6. MQTT CONNECTION ==========
 
 bool connectMQTT() {
-  if (mqttClient.connected()) {
+  String clientId =
+    "SmartTrafficESP32-" +
+    String((uint32_t)ESP.getEfuseMac(), HEX);
+
+  Serial.print("Connecting to MQTT broker... ");
+
+  if (mqtt.connect(clientId.c_str())) {
+    Serial.println("connected!");
+
+    if (mqtt.subscribe(MQTT_SIGNAL_TOPIC)) {
+      Serial.print("Subscribed to: ");
+      Serial.println(MQTT_SIGNAL_TOPIC);
+    } else {
+      Serial.println("Subscription failed.");
+      mqtt.disconnect();
+      return false;
+    }
+
     return true;
   }
 
-  Serial.print("Connecting to MQTT broker at ");
-  Serial.print(MQTT_BROKER);
-  Serial.print(":");
-  Serial.println(MQTT_PORT);
+  Serial.print("Connection failed. MQTT state: ");
+  Serial.println(mqtt.state());
 
-  String clientId = "esp32-traffic-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-
-  if (mqttClient.connect(clientId.c_str())) {
-    Serial.println("MQTT connected.");
-    mqttClient.subscribe(MQTT_SIGNAL_TOPIC, 1);
-    publishStatus("mqtt_connected");
-    return true;
-  }
-
-  Serial.print("MQTT connection failed, rc=");
-  Serial.println(mqttClient.state());
   return false;
 }
 
-// =========================
-// 8. FAIL-SAFE FIXED TIMER
-// =========================
-
-void startFallbackCycle() {
-  fallbackLane = 0;
-  fallbackPhase = FALLBACK_GREEN;
-  phaseStartedAt = millis();
-  setAllRed();
-  setLaneSignal(fallbackLane, "GREEN");
-  Serial.println("FAIL-SAFE: fixed timer started.");
-}
-
-void runFallbackCycle() {
-  unsigned long elapsed = millis() - phaseStartedAt;
-
-  if (fallbackPhase == FALLBACK_GREEN && elapsed >= FALLBACK_GREEN_MS) {
-    fallbackPhase = FALLBACK_YELLOW;
-    phaseStartedAt = millis();
-    setLaneSignal(fallbackLane, "YELLOW");
-    return;
-  }
-
-  if (fallbackPhase == FALLBACK_YELLOW && elapsed >= FALLBACK_YELLOW_MS) {
-    fallbackPhase = FALLBACK_ALL_RED;
-    phaseStartedAt = millis();
-    setAllRed();
-    return;
-  }
-
-  if (fallbackPhase == FALLBACK_ALL_RED && elapsed >= FALLBACK_ALL_RED_MS) {
-    fallbackLane = (fallbackLane + 1) % 4;
-    fallbackPhase = FALLBACK_GREEN;
-    phaseStartedAt = millis();
-    setLaneSignal(fallbackLane, "GREEN");
-  }
-}
-
-void expireExternalCommandIfNeeded() {
-  if (activeLane < 0 || activeSignal == "RED") {
-    return;
-  }
-
-  if (activeCommandDurationMs == 0) {
-    return;
-  }
-
-  if (millis() - activeCommandStartedAt >= activeCommandDurationMs) {
-    // End the externally commanded phase safely.
-    setAllRed();
-    activeLane = -1;
-    activeSignal = "RED";
-    activeCommandDurationMs = 0;
-    publishStatus("command_expired");
-  }
-}
-
-// =========================
-// 9. SETUP
-// =========================
+// ========== 7. SETUP ==========
 
 void setup() {
   Serial.begin(115200);
 
+  // Configure all 12 LED pins
   for (int i = 0; i < 4; i++) {
     pinMode(lanePins[i].red, OUTPUT);
     pinMode(lanePins[i].yellow, OUTPUT);
     pinMode(lanePins[i].green, OUTPUT);
   }
 
-  // Critical safe startup state.
+  // Safe initial state
   setAllRed();
 
-  mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
-  mqttClient.setCallback(mqttCallback);
-  mqttClient.setBufferSize(512);
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(512);
+  mqtt.setKeepAlive(30);
+  mqtt.setSocketTimeout(3);
 
   connectWiFi();
-  connectMQTT();
-
-  // Start the fallback state if MQTT is not immediately available.
-  if (!mqttClient.connected()) {
-    startFallbackCycle();
-  } else {
-    wasMqttConnected = true;
-  }
 }
 
-// =========================
-// 10. LOOP
-// =========================
+// ========== 8. MAIN LOOP ==========
 
 void loop() {
+  // If Wi-Fi is lost, return to all red
   if (WiFi.status() != WL_CONNECTED) {
-    connectWiFi();
+    setAllRed();
+    commandActive = false;
+
+    WiFi.reconnect();
+    delay(500);
+    return;
   }
 
-  if (!mqttClient.connected()) {
-    // Enter the fixed-timer fallback exactly when the MQTT connection drops.
-    if (wasMqttConnected) {
-      wasMqttConnected = false;
-      startFallbackCycle();
-    }
+  // Reconnect MQTT when disconnected
+  if (!mqtt.connected()) {
+    setAllRed();
+    commandActive = false;
 
     unsigned long now = millis();
 
-    if (now - lastMqttReconnectAttempt >= MQTT_RECONNECT_INTERVAL_MS) {
-      lastMqttReconnectAttempt = now;
+    if (now - lastReconnectAttempt >= 5000) {
+      lastReconnectAttempt = now;
       connectMQTT();
     }
 
-    // Keep the prototype safe and functional without MQTT.
-    runFallbackCycle();
-  } else {
-    if (!wasMqttConnected) {
-      wasMqttConnected = true;
-    }
-
-    mqttClient.loop();
-    expireExternalCommandIfNeeded();
+    delay(10);
+    return;
   }
 
-  delay(10);
+  // Process incoming MQTT messages
+  mqtt.loop();
+
+  // Expired command: return to all red
+  if (commandActive &&
+      (long)(millis() - commandEndsAt) >= 0) {
+
+    setAllRed();
+    commandActive = false;
+
+    Serial.println(
+      "Command expired: all lanes RED."
+    );
+  }
 }
